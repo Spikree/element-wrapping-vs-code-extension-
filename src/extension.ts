@@ -1,309 +1,239 @@
 import * as vscode from "vscode";
+import { parseAbbreviation, renderCloseTag, renderOpenTag, TagSpec } from "./abbreviation";
+import { FormatOptions, renameElement, TextEdit, unwrapElement, wrapRange } from "./edits";
+import { elementEnd, expandToWholeTags, findInnermost, scanElements, ScanOptions, TagNode } from "./scanner";
+import { pickTag, promptedAttributes } from "./tagPicker";
 
-interface TagOption {
-  label: string;
-  description: string;
-  attributes?: string[];
+const RECENT_TAGS_KEY = "htmlWrapper.recentTags";
+const MAX_RECENT_TAGS = 5;
+const TAG_NAME = /^[A-Za-z][\w:.-]*$/;
+
+/** Languages where tags are JSX: `className`, fragments, case-sensitive names. */
+const JSX_LANGUAGES = new Set(["javascriptreact", "typescriptreact", "javascript", "typescript"]);
+/** Languages where `class` must be written `className`. */
+const CLASS_NAME_LANGUAGES = new Set(["javascriptreact", "typescriptreact"]);
+
+interface WrapArgs {
+  /** Wrap with this abbreviation instead of asking, e.g. "div.card". */
+  tag?: string;
 }
 
-const HTML_TAGS: TagOption[] = [
-  { label: "div", description: "Generic container" },
-  { label: "section", description: "Thematic grouping of content" },
-  { label: "article", description: "Self-contained composition" },
-  { label: "header", description: "Introductory content" },
-  { label: "footer", description: "Footer content" },
-  { label: "main", description: "Main content" },
-  { label: "nav", description: "Navigation section" },
-  { label: "aside", description: "Sidebar content" },
-  { label: "form", description: "Form container" },
-  { label: "table", description: "Table container" },
-  { label: "blockquote", description: "Block quotation" },
-  { label: "ul", description: "Unordered list" },
-  { label: "ol", description: "Ordered list" },
-  { label: "span", description: "Inline container" },
-  { label: "a", description: "Hyperlink", attributes: ["href"] },
-  { label: "strong", description: "Strong importance" },
-  { label: "em", description: "Emphasized text" },
-  { label: "code", description: "Code snippet" },
-  { label: "mark", description: "Marked text" },
-];
+interface RenameArgs {
+  /** Rename to this tag name instead of asking. */
+  name?: string;
+}
 
 export function activate(context: vscode.ExtensionContext) {
-  console.log('HTML Wrapper extension is now active!');
-
-  let disposable = vscode.commands.registerTextEditorCommand(
-    "html-wrapper.wrapper",
-    async (textEditor: vscode.TextEditor) => {
-      try {
-        // Get the selected text or the current line if no selection
-        const selection = textEditor.selection;
-        const selectedText = textEditor.document.getText(selection);
-        
-        // If there's no selection, try to find the tag at cursor position
-        if (selection.isEmpty) {
-          const cursorPosition = selection.active;
-          const line = textEditor.document.lineAt(cursorPosition.line).text;
-          
-          // Check if cursor is inside a tag
-          const openingTag = findOpeningTag(textEditor.document, cursorPosition);
-          if (!openingTag) {
-            vscode.window.showErrorMessage("Please select an HTML element or place cursor inside one.");
-            return;
-          }
-        }
-
-        // Show Quick Pick to select a tag with descriptions
-        const tag = await vscode.window.showQuickPick(
-          HTML_TAGS.map(tag => ({
-            label: tag.label,
-            description: tag.description,
-            detail: tag.attributes ? `Available attributes: ${tag.attributes.join(', ')}` : undefined
-          })),
-          {
-            placeHolder: "Select the HTML tag to wrap with",
-            matchOnDescription: true,
-            matchOnDetail: true
-          }
-        );
-
-        if (!tag) {
-          vscode.window.showInformationMessage("No tag selected. Aborting wrap operation.");
-          return;
-        }
-
-        // Get attributes if the tag has them
-        let attributes = '';
-        const selectedTag = HTML_TAGS.find(t => t.label === tag.label);
-        if (selectedTag?.attributes?.length) {
-          const attributeValues = await Promise.all(
-            selectedTag.attributes.map(async (attr) => {
-              const value = await vscode.window.showInputBox({
-                prompt: `Enter value for ${attr} attribute`,
-                placeHolder: `Enter ${attr} value...`
-              });
-              return value ? `${attr}="${value}"` : '';
-            })
-          );
-          attributes = attributeValues.filter(v => v).join(' ');
-        }
-
-        const startPosition = selection.start;
-        const openingTag = findOpeningTag(textEditor.document, startPosition);
-        
-        if (!openingTag) {
-          // If no opening tag found, wrap the selection itself
-          if (!selection.isEmpty) {
-            const indentation = getIndentation(textEditor.document, selection.start.line);
-            const wrappedText = formatWrappedText(selectedText, tag.label, attributes, indentation);
-            
-            const success = await textEditor.edit((editBuilder: vscode.TextEditorEdit) => {
-              editBuilder.replace(selection, wrappedText);
-            });
-
-            if (success) {
-              vscode.window.showInformationMessage(`Text wrapped in <${tag.label}> successfully!`);
-            }
-            return;
-          }
-          vscode.window.showErrorMessage("Failed to find HTML element to wrap.");
-          return;
-        }
-
-        const closingTag = findClosingTag(textEditor.document, openingTag);
-        if (!closingTag) {
-          vscode.window.showErrorMessage("Failed to find matching closing tag.");
-          return;
-        }
-
-        // Get the content to wrap and its indentation
-        const contentToWrap = textEditor.document.getText(
-          new vscode.Range(openingTag.start, closingTag.end)
-        );
-        const indentation = getIndentation(textEditor.document, openingTag.start.line);
-        
-        // Format the wrapped text with proper indentation
-        const wrappedText = formatWrappedText(contentToWrap, tag.label, attributes, indentation);
-
-        // Replace the selected HTML content with the wrapped text
-        const success = await textEditor.edit((editBuilder: vscode.TextEditorEdit) => {
-          editBuilder.replace(
-            new vscode.Range(openingTag.start, closingTag.end),
-            wrappedText
-          );
-        });
-
-        if (success) {
-          vscode.window.showInformationMessage(
-            `HTML element wrapped in <${tag.label}> successfully!`
-          );
-        } else {
-          vscode.window.showErrorMessage("Failed to replace text. Try again.");
-        }
-      } catch (error) {
-        const errorMessage = error instanceof Error ? error.message : 'Unknown error occurred';
-        vscode.window.showErrorMessage(`Error: ${errorMessage}`);
-        console.error("Error in HTML wrapper:", error);
-      }
-    }
+  context.subscriptions.push(
+    registerEditorCommand("html-wrapper.wrapper", (editor, args?: WrapArgs) => wrap(context, editor, args)),
+    registerEditorCommand("html-wrapper.unwrap", (editor) => unwrap(editor)),
+    registerEditorCommand("html-wrapper.rename", (editor, args?: RenameArgs) => rename(editor, args)),
   );
+}
 
-  context.subscriptions.push(disposable);
+/**
+ * Registers a command that acts on the active editor. Unlike
+ * registerTextEditorCommand, the returned promise is awaited, so callers of
+ * executeCommand (keybindings with args, tests) see the finished edit.
+ */
+function registerEditorCommand<A>(
+  id: string,
+  handler: (editor: vscode.TextEditor, args?: A) => Promise<void>,
+): vscode.Disposable {
+  return vscode.commands.registerCommand(id, async (args?: A) => {
+    const editor = vscode.window.activeTextEditor;
+    if (!editor) {
+      vscode.window.showErrorMessage("Open a file to use Wrapper HTML.");
+      return;
+    }
+    try {
+      await handler(editor, args);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      vscode.window.showErrorMessage(`Wrapper HTML: ${message}`);
+      console.error("Wrapper HTML:", error);
+    }
+  });
 }
 
 export function deactivate() {}
 
-function getIndentation(document: vscode.TextDocument, lineNumber: number): string {
-  const line = document.lineAt(lineNumber).text;
-  const match = line.match(/^\s*/);
-  return match ? match[0] : '';
+async function wrap(context: vscode.ExtensionContext, editor: vscode.TextEditor, args?: WrapArgs) {
+  const { document, selection } = editor;
+  const version = document.version;
+
+  let start: number;
+  let end: number;
+  if (selection.isEmpty) {
+    const element = elementAtSelection(editor);
+    if (!element) {
+      vscode.window.showErrorMessage("Place the cursor inside an HTML element, or select the text to wrap.");
+      return;
+    }
+    start = element.openStart;
+    end = elementEnd(element);
+  } else {
+    // Never split a tag: e.g. double-clicking `div` in `<div class="x">`
+    // selects just the name, and that should wrap the whole element.
+    const elements = scanElements(document.getText(), scanOptions(document));
+    ({ start, end } = expandToWholeTags(
+      elements,
+      document.offsetAt(selection.start),
+      document.offsetAt(selection.end),
+    ));
+  }
+
+  const jsx = JSX_LANGUAGES.has(document.languageId);
+  // From the context menu VS Code passes the file URI here, not WrapArgs.
+  const givenTag = typeof args?.tag === "string" ? args.tag : undefined;
+  const abbreviation = givenTag ?? (await pickTag(recentTags(context), jsx));
+  if (abbreviation === undefined) {
+    return;
+  }
+  const spec = parseAbbreviation(abbreviation);
+  if (!spec) {
+    vscode.window.showErrorMessage(`"${abbreviation}" is not a valid tag.`);
+    return;
+  }
+  if (spec.name === "" && !jsx) {
+    vscode.window.showErrorMessage("Fragments (<>) can only be used in JSX files.");
+    return;
+  }
+  if (givenTag === undefined && !(await askForAttributes(spec))) {
+    return;
+  }
+
+  if (document.version !== version) {
+    vscode.window.showErrorMessage("The document changed while picking a tag. Try again.");
+    return;
+  }
+
+  const classAttribute = CLASS_NAME_LANGUAGES.has(document.languageId) ? "className" : "class";
+  const edit = wrapRange(
+    document.getText(),
+    start,
+    end,
+    renderOpenTag(spec, { classAttribute }),
+    renderCloseTag(spec),
+    formatOptions(editor),
+  );
+  if (!edit) {
+    vscode.window.showErrorMessage("The selection is empty; there is nothing to wrap.");
+    return;
+  }
+
+  if (await applyEdits(editor, [edit])) {
+    await rememberTag(context, abbreviation.trim());
+    vscode.window.showInformationMessage(`Wrapped in <${spec.name}>.`);
+  } else {
+    vscode.window.showErrorMessage("Failed to wrap the text. Try again.");
+  }
 }
 
-function formatWrappedText(content: string, tagName: string, attributes: string, indentation: string): string {
-  const tabSize = 2; // You can adjust this based on your preferences
-  const innerIndentation = indentation + ' '.repeat(tabSize);
-  
-  // Split content into lines and add proper indentation
-  const lines = content.split('\n');
-  const formattedLines = lines.map((line) => {
-    // Skip indentation for the first line if it's just a single line
-    if (lines.length === 1) {
-      return line;
+async function unwrap(editor: vscode.TextEditor) {
+  const element = elementAtSelection(editor, (el) => el.closeEnd !== undefined);
+  if (!element) {
+    vscode.window.showErrorMessage("Place the cursor inside an element that has a closing tag.");
+    return;
+  }
+  const edits = unwrapElement(editor.document.getText(), element, formatOptions(editor));
+  if (!(await applyEdits(editor, edits))) {
+    vscode.window.showErrorMessage("Failed to remove the tag. Try again.");
+  }
+}
+
+async function rename(editor: vscode.TextEditor, args?: RenameArgs) {
+  const { document } = editor;
+  const version = document.version;
+  const element = elementAtSelection(editor, (el) => el.name !== "");
+  if (!element) {
+    vscode.window.showErrorMessage("Place the cursor inside the element you want to rename.");
+    return;
+  }
+
+  const givenName = typeof args?.name === "string" ? args.name : undefined;
+  const newName = (
+    givenName ??
+    (await vscode.window.showInputBox({
+      prompt: `Rename <${element.name}> to`,
+      value: element.name,
+      valueSelection: [0, element.name.length],
+      validateInput: (value) => (TAG_NAME.test(value.trim()) ? undefined : "Enter a valid tag name, like section"),
+    }))
+  )?.trim();
+  if (!newName || newName === element.name) {
+    return;
+  }
+  if (!TAG_NAME.test(newName)) {
+    vscode.window.showErrorMessage(`"${newName}" is not a valid tag name.`);
+    return;
+  }
+  if (document.version !== version) {
+    vscode.window.showErrorMessage("The document changed while renaming. Try again.");
+    return;
+  }
+  if (!(await applyEdits(editor, renameElement(element, newName)))) {
+    vscode.window.showErrorMessage("Failed to rename the tag. Try again.");
+  }
+}
+
+/** The innermost element around the primary selection. */
+function elementAtSelection(editor: vscode.TextEditor, filter?: (element: TagNode) => boolean): TagNode | undefined {
+  const { document, selection } = editor;
+  const elements = scanElements(document.getText(), scanOptions(document));
+  const start = document.offsetAt(selection.start);
+  const end = document.offsetAt(selection.end);
+  return filter ? findInnermost(elements, start, end, filter) : findInnermost(elements, start, end);
+}
+
+function scanOptions(document: vscode.TextDocument): ScanOptions {
+  const jsx = JSX_LANGUAGES.has(document.languageId);
+  return { caseSensitive: jsx, voidElements: !jsx };
+}
+
+function formatOptions(editor: vscode.TextEditor): FormatOptions {
+  const { insertSpaces, indentSize, tabSize } = editor.options;
+  const size = typeof indentSize === "number" ? indentSize : typeof tabSize === "number" ? tabSize : 2;
+  return {
+    indentUnit: insertSpaces === false ? "\t" : " ".repeat(size),
+    eol: editor.document.eol === vscode.EndOfLine.CRLF ? "\r\n" : "\n",
+  };
+}
+
+/** Asks for attributes such as href for <a>. Resolves to false if cancelled. */
+async function askForAttributes(spec: TagSpec): Promise<boolean> {
+  for (const name of promptedAttributes(spec.name)) {
+    if (spec.attributes.some((attribute) => attribute.name === name)) {
+      continue;
     }
-    // Add inner indentation to all lines except empty ones
-    return line.trim() ? innerIndentation + line : line;
+    const value = await vscode.window.showInputBox({
+      prompt: `Value for the ${name} attribute (leave empty to skip)`,
+      placeHolder: `${name}...`,
+    });
+    if (value === undefined) {
+      return false;
+    }
+    if (value !== "") {
+      spec.attributes.push({ name, value });
+    }
+  }
+  return true;
+}
+
+function applyEdits(editor: vscode.TextEditor, edits: TextEdit[]): Thenable<boolean> {
+  const { document } = editor;
+  return editor.edit((builder) => {
+    for (const edit of edits) {
+      builder.replace(new vscode.Range(document.positionAt(edit.start), document.positionAt(edit.end)), edit.newText);
+    }
   });
-
-  // Join lines and add the wrapper tag
-  const formattedContent = formattedLines.join('\n');
-  const openingTag = attributes ? `<${tagName} ${attributes}>` : `<${tagName}>`;
-  
-  // If content is a single line, keep it on one line
-  if (lines.length === 1) {
-    return `${openingTag}${formattedContent}</${tagName}>`;
-  }
-  
-  // For multi-line content, add proper line breaks and indentation
-  return `${openingTag}\n${formattedContent}\n${indentation}</${tagName}>`;
 }
 
-function findOpeningTag(
-  document: vscode.TextDocument,
-  position: vscode.Position
-): vscode.Range | undefined {
-  const openingTagRegex = /<[a-zA-Z][a-zA-Z0-9-]*(?:\s+[^>]*)?>/g;
-  let lineNumber = position.line;
-  let bestMatch: vscode.Range | undefined;
-  let bestMatchDistance = Infinity;
-
-  // First, check the current line and a few lines above
-  while (lineNumber >= 0) {
-    const lineText = document.lineAt(lineNumber).text;
-    const matches = [...lineText.matchAll(openingTagRegex)];
-    
-    for (const match of matches) {
-      const startChar = match.index!;
-      const endChar = startChar + match[0].length;
-      
-      // If we're on the same line as the position
-      if (lineNumber === position.line) {
-        // If position is within the tag
-        if (position.character >= startChar && position.character <= endChar) {
-          return new vscode.Range(
-            new vscode.Position(lineNumber, startChar),
-            new vscode.Position(lineNumber, endChar)
-          );
-        }
-        // If position is after the tag, keep track of the closest tag
-        else if (position.character > endChar) {
-          const distance = position.character - endChar;
-          if (distance < bestMatchDistance) {
-            bestMatchDistance = distance;
-            bestMatch = new vscode.Range(
-              new vscode.Position(lineNumber, startChar),
-              new vscode.Position(lineNumber, endChar)
-            );
-          }
-        }
-      }
-      // For lines above, keep track of the last tag found
-      else if (lineNumber < position.line) {
-        bestMatch = new vscode.Range(
-          new vscode.Position(lineNumber, startChar),
-          new vscode.Position(lineNumber, endChar)
-        );
-      }
-    }
-
-    // If we found a match on the current line, return it
-    if (lineNumber === position.line && bestMatch) {
-      return bestMatch;
-    }
-
-    lineNumber--;
-  }
-
-  return bestMatch;
+function recentTags(context: vscode.ExtensionContext): string[] {
+  return context.globalState.get<string[]>(RECENT_TAGS_KEY, []);
 }
 
-function findClosingTag(
-  document: vscode.TextDocument,
-  openingTagRange: vscode.Range
-): vscode.Range | undefined {
-  const openingTagText = document.getText(openingTagRange);
-  const tagNameMatch = openingTagText.match(/<([a-zA-Z][a-zA-Z0-9-]*)/);
-  
-  if (!tagNameMatch) {
-    return undefined;
-  }
-
-  const tagName = tagNameMatch[1];
-  const closingTagRegex = new RegExp(`</${tagName}>`, "gi");
-  const openingTagRegex = new RegExp(`<${tagName}(?:\\s+[^>]*)?>`,"gi");
-  
-  let lineNumber = openingTagRange.start.line;
-  let tagCount = 1;
-  let lastClosingTag: vscode.Range | undefined;
-
-  // First pass: count tags and find the matching closing tag
-  while (lineNumber < document.lineCount) {
-    const lineText = document.lineAt(lineNumber).text;
-    
-    // Count opening tags in this line
-    const openingMatches = lineText.match(openingTagRegex) || [];
-    // Count closing tags in this line
-    const closingMatches = lineText.match(closingTagRegex) || [];
-    
-    // Skip the first opening tag if we're on the same line as the opening tag range
-    if (lineNumber === openingTagRange.start.line) {
-      tagCount += openingMatches.length - 1;
-    } else {
-      tagCount += openingMatches.length;
-    }
-    
-    tagCount -= closingMatches.length;
-
-    // Found a potential closing tag
-    if (closingMatches.length > 0) {
-      const lastClosingTagMatch = [...lineText.matchAll(closingTagRegex)].pop();
-      if (lastClosingTagMatch) {
-        const startChar = lastClosingTagMatch.index!;
-        const endChar = startChar + lastClosingTagMatch[0].length;
-        lastClosingTag = new vscode.Range(
-          new vscode.Position(lineNumber, startChar),
-          new vscode.Position(lineNumber, endChar)
-        );
-        
-        // If we've found our matching closing tag
-        if (tagCount === 0) {
-          return lastClosingTag;
-        }
-      }
-    }
-
-    lineNumber++;
-  }
-
-  // If we didn't find a matching closing tag but found some closing tags,
-  // return the last one we found
-  return lastClosingTag;
+async function rememberTag(context: vscode.ExtensionContext, abbreviation: string) {
+  const recent = [abbreviation, ...recentTags(context).filter((tag) => tag !== abbreviation)];
+  await context.globalState.update(RECENT_TAGS_KEY, recent.slice(0, MAX_RECENT_TAGS));
 }

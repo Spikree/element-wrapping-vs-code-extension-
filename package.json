@@ -1,17 +1,15 @@
 {
   "name": "wrapper-html",
   "displayName": "wrapper html",
-  "description": "An extension to wrap selected text with an HTML tag while maintaining proper indentation and structure.",
+  "description": "Wrap, unwrap and rename HTML and JSX tags with proper indentation. Type any tag Emmet-style, like div.card#main.",
   "publisher": "Spikey",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "engines": {
-    "vscode": "^1.87.0"
+    "vscode": "^1.100.0"
   },
   "categories": [
+    "Formatters",
     "Other"
-  ],
-  "activationEvents": [
-    "onCommand:html-wrapper.wrapper"
   ],
   "main": "./out/extension.js",
   "icon": "image.png",
@@ -19,13 +17,68 @@
     "commands": [
       {
         "command": "html-wrapper.wrapper",
-        "title": "Wrap HTML with Tag"
+        "title": "Wrap with Tag",
+        "category": "Wrapper HTML"
+      },
+      {
+        "command": "html-wrapper.unwrap",
+        "title": "Remove Tag (Unwrap)",
+        "category": "Wrapper HTML"
+      },
+      {
+        "command": "html-wrapper.rename",
+        "title": "Rename Tag",
+        "category": "Wrapper HTML"
       }
     ],
+    "submenus": [
+      {
+        "id": "html-wrapper.menu",
+        "label": "Wrapper HTML"
+      }
+    ],
+    "menus": {
+      "editor/context": [
+        {
+          "submenu": "html-wrapper.menu",
+          "group": "1_modification",
+          "when": "editorLangId =~ /^(html|xml|vue|svelte|astro|php|javascriptreact|typescriptreact|handlebars|razor|aspnetcorerazor|django-html|jinja-html|erb|liquid|nunjucks|markdown)$/"
+        }
+      ],
+      "html-wrapper.menu": [
+        {
+          "command": "html-wrapper.wrapper",
+          "group": "1_tags@1"
+        },
+        {
+          "command": "html-wrapper.unwrap",
+          "group": "1_tags@2"
+        },
+        {
+          "command": "html-wrapper.rename",
+          "group": "1_tags@3"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "html-wrapper.wrapper",
+          "when": "editorIsOpen"
+        },
+        {
+          "command": "html-wrapper.unwrap",
+          "when": "editorIsOpen"
+        },
+        {
+          "command": "html-wrapper.rename",
+          "when": "editorIsOpen"
+        }
+      ]
+    },
     "keybindings": [
       {
         "command": "html-wrapper.wrapper",
         "key": "ctrl+1",
+        "mac": "ctrl+cmd+w",
         "when": "editorTextFocus"
       }
     ]
@@ -35,21 +88,30 @@
     "compile": "tsc -p ./",
     "watch": "tsc -watch -p ./",
     "pretest": "npm run compile && npm run lint",
-    "lint": "eslint src --ext ts",
-    "test": "vscode-test"
+    "lint": "eslint src",
+    "test": "vscode-test",
+    "package": "vsce package",
+    "publish": "vsce publish"
   },
   "devDependencies": {
-    "@types/mocha": "^10.0.6",
-    "@types/node": "18.x",
-    "@types/vscode": "^1.87.0",
-    "@typescript-eslint/eslint-plugin": "^7.0.2",
-    "@typescript-eslint/parser": "^7.0.2",
-    "@vscode/test-cli": "^0.0.6",
-    "@vscode/test-electron": "^2.3.9",
-    "eslint": "^8.56.0",
-    "typescript": "^5.3.3"
+    "@eslint/js": "^10.0.1",
+    "@types/mocha": "^10.0.10",
+    "@types/node": "22.x",
+    "@types/vscode": "^1.100.0",
+    "@vscode/test-cli": "^0.0.15",
+    "@vscode/test-electron": "^3.1.0",
+    "@vscode/vsce": "^4.1.1",
+    "eslint": "^10.15.0",
+    "typescript": "~6.0.3",
+    "typescript-eslint": "^8.74.0"
   },
-  "dependencies": {
-    "vsce": "^1.97.0"
-  }
+  "keywords": [
+    "html",
+    "wrap",
+    "tag",
+    "jsx",
+    "emmet",
+    "unwrap",
+    "rename tag"
+  ]
 }
